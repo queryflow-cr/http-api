@@ -47,13 +47,16 @@ module QueryFlow
       @first : Arrow::RecordBatch?
       @inner : RecordBatchStream
 
+      # Wraps an optional prefetched `first` batch in front of `inner`.
       def initialize(@first : Arrow::RecordBatch?, @inner : RecordBatchStream)
       end
 
+      # Returns the output Arrow schema of the underlying stream.
       def schema : Arrow::Schema
         @inner.schema
       end
 
+      # Yields the prefetched first batch once, then delegates to the underlying stream.
       def next_message : StreamMessage
         if fb = @first
           @first = nil
@@ -62,6 +65,7 @@ module QueryFlow
         @inner.next_message
       end
 
+      # Releases any unconsumed prefetched batch and closes the underlying stream.
       def close : Nil
         if fb = @first
           @first = nil
@@ -74,19 +78,25 @@ module QueryFlow
     # Tracks an active SSE or WebSocket streaming query so `#stop` can cancel and
     # wait for deterministic cleanup of all off-GC buffers.
     private class ActiveStream
+      # Cancellation token triggered when the client disconnects or the server stops.
       getter cancellation : CancellationToken
+      # Underlying query result stream owned by this active connection.
       getter stream : RecordBatchStream
+      # Channel closed once the streaming handler finishes cleanup.
       getter done : Channel(Nil)
 
+      # Creates an `ActiveStream` handle for tracking a live SSE or WebSocket query.
       def initialize(@cancellation : CancellationToken, @stream : RecordBatchStream)
         @done = Channel(Nil).new(1)
       end
 
+      # Cancels the active query and closes its underlying stream.
       def cancel : Nil
         @cancellation.cancel
         @stream.close
       end
 
+      # Signals that the streaming handler has completed cleanup.
       def mark_done : Nil
         @done.close
       end
@@ -290,6 +300,7 @@ module QueryFlow
         end
       end
 
+      # Top-level HTTP request router handling health checks, authentication, and API endpoints.
       private def handle_request(context : HTTP::Server::Context) : Nil
         req = context.request
         res = context.response
@@ -382,6 +393,7 @@ module QueryFlow
         end
       end
 
+      # Verifies legacy static bearer token authentication using constant-time comparison.
       private def authorized_legacy?(req : HTTP::Request) : Bool
         expected = @auth_token
         return true unless expected
@@ -397,6 +409,7 @@ module QueryFlow
         Crypto::Subtle.constant_time_compare(provided.to_slice, expected.to_slice)
       end
 
+      # Handles `GET /v1/tables` by listing all registered catalogs, schemas, tables, and columns.
       private def handle_tables(res : HTTP::Server::Response) : Nil
         entries = [] of {String, String, String, TableProvider}
         @session.each_catalog do |cat_name, cat|
@@ -435,6 +448,7 @@ module QueryFlow
         end
       end
 
+      # Handles `GET /metrics` by rendering Prometheus exposition text from query and usage metrics.
       private def handle_metrics(res : HTTP::Server::Response) : Nil
         res.status = HTTP::Status::OK
         res.content_type = "text/plain; version=0.0.4"
@@ -445,6 +459,7 @@ module QueryFlow
         res.print(body)
       end
 
+      # Handles `POST /v1/sql`, streaming query results in JSON, NDJSON, CSV, or Arrow IPC format.
       private def handle_sql(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
         raw_bytes = begin
           read_bounded_body(req)
@@ -698,6 +713,7 @@ module QueryFlow
         end
       end
 
+      # Handles `GET /v1/stream`, streaming live query rows and watermarks over Server-Sent Events.
       private def handle_sse_stream(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
         sql = req.query_params["sql"]?.try(&.strip)
         if sql.nil? || sql.empty?
@@ -810,6 +826,7 @@ module QueryFlow
         end
       end
 
+      # Validates the `sql` parameter and WebSocket upgrade headers before dispatching to `@ws_handler`.
       private def handle_ws_upgrade(context : HTTP::Server::Context) : Nil
         req = context.request
         res = context.response
@@ -834,6 +851,7 @@ module QueryFlow
         end
       end
 
+      # Runs an upgraded WebSocket session streaming query changelog events, watermarks, and pings.
       private def handle_ws_session(ws : HTTP::WebSocket, context : HTTP::Server::Context) : Nil
         sql = context.request.query_params["sql"]?.try(&.strip) || ""
         effective_timeout = resolve_timeout(context.request.query_params["timeout_ms"]?.try(&.to_i64?))
@@ -939,6 +957,7 @@ module QueryFlow
         end
       end
 
+      # Handles Prometheus/Grafana `/api/v1/*` PromQL queries with tenant quota enforcement.
       private def handle_promql_api(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
         permit : Security::QueryPermit? = nil
         if qe = @quota_enforcer
@@ -970,6 +989,7 @@ module QueryFlow
         end
       end
 
+      # Handles `POST /api/v1/write` Prometheus Remote-Write ingestion into `@otel_hub`.
       private def handle_prom_remote_write(req : HTTP::Request, res : HTTP::Server::Response, tenant_id : String) : Nil
         hub = @otel_hub
         unless hub
@@ -1020,6 +1040,7 @@ module QueryFlow
         end
       end
 
+      # Reads the request body up to `@max_body_bytes`, raising `Otel::PayloadTooLargeError` if exceeded.
       private def read_bounded_body(req : HTTP::Request) : Bytes
         if cl = req.content_length
           if @max_body_bytes > 0 && cl > @max_body_bytes
@@ -1033,6 +1054,7 @@ module QueryFlow
         end
       end
 
+      # Resolves the effective query timeout from a per-request millisecond override or server default.
       private def resolve_timeout(req_timeout_ms : Int64?) : Time::Span?
         if ms = req_timeout_ms
           return ms.milliseconds if ms > 0
@@ -1040,6 +1062,7 @@ module QueryFlow
         @query_timeout
       end
 
+      # Enforces per-query memory limits and tenant scan/memory quotas during execution.
       private def enforce_query_budgets!(
         tenant_id : String,
         ctx : TaskContext,
@@ -1054,6 +1077,7 @@ module QueryFlow
         end
       end
 
+      # Advances `stream` past non-data messages to fetch the first `Arrow::RecordBatch`, or `nil` on EOF.
       private def pull_first_batch(stream : RecordBatchStream) : Arrow::RecordBatch?
         loop do
           msg = stream.next_message
@@ -1070,10 +1094,12 @@ module QueryFlow
         end
       end
 
+      # Estimates the byte size of `batch` for scan-byte quota accounting.
       private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
         batch.row_count.to_i64 * Math.max(batch.schema.size, 1).to_i64 * 8_i64
       end
 
+      # Records a failed query execution and any collected operator snapshots into `@registry`.
       private def record_failed_query(
         query_id : String,
         sql : String,
@@ -1100,6 +1126,7 @@ module QueryFlow
         )
       end
 
+      # Registers an active streaming query so `#stop` can cancel and await its cleanup.
       private def register_active_stream(
         cancellation : CancellationToken,
         stream : RecordBatchStream,
@@ -1109,11 +1136,13 @@ module QueryFlow
         active
       end
 
+      # Removes `active` from the active streams list and marks it done.
       private def unregister_active_stream(active : ActiveStream) : Nil
         @active_mutex.synchronize { @active_streams.delete(active) }
         active.mark_done
       end
 
+      # Determines the `OutputFormat` from explicit body/query parameters or the HTTP `Accept` header.
       private def resolve_output_format(
         body_format : String?,
         query_format : String?,
@@ -1144,6 +1173,7 @@ module QueryFlow
         OutputFormat::Json
       end
 
+      # Parses a format name or MIME type string into an `OutputFormat`, or `nil` if unsupported.
       private def parse_format_token(raw : String) : OutputFormat?
         case raw.strip.downcase
         when "json", "application/json"
@@ -1159,6 +1189,7 @@ module QueryFlow
         end
       end
 
+      # Writes a JSON `{"error": ...}` error response with the given HTTP `status`.
       private def write_json_error(
         res : HTTP::Server::Response,
         status : HTTP::Status,
@@ -1173,6 +1204,7 @@ module QueryFlow
         end
       end
 
+      # Serializes an `Arrow::Schema` as a JSON array of field descriptors.
       private def write_schema_json(json : JSON::Builder, schema : Arrow::Schema) : Nil
         json.array do
           schema.fields.each do |field|
@@ -1185,6 +1217,7 @@ module QueryFlow
         end
       end
 
+      # Writes all logical rows of `batch` as SSE `id:`/`data:` frames, skipping events up to `last_event_id`.
       private def write_sse_batch(
         io : IO,
         batch : Arrow::RecordBatch,
@@ -1202,6 +1235,7 @@ module QueryFlow
         seq
       end
 
+      # Sends each logical row of `batch` as a JSON changelog frame over `ws`.
       private def send_ws_batch(
         ws : HTTP::WebSocket,
         batch : Arrow::RecordBatch,
@@ -1215,6 +1249,7 @@ module QueryFlow
         end
       end
 
+      # Serializes a single changelog row (`{"op": ..., "row": ...}`) to `io`.
       private def write_changelog_event_json(
         io : IO,
         batch : Arrow::RecordBatch,
@@ -1236,6 +1271,7 @@ module QueryFlow
         end
       end
 
+      # Yields each logical physical row index in `batch`, honoring any active selection vector.
       private def each_logical_row(batch : Arrow::RecordBatch, & : Int32 ->) : Nil
         if sel = batch.selection
           sel_ptr = sel.indices_ptr
@@ -1347,6 +1383,7 @@ module QueryFlow
         is_first
       end
 
+      # Writes `bytes` as a JSON-escaped quoted string directly into `buf`.
       @[AlwaysInline]
       private def write_escaped_json_bytes(buf : IO::Memory, bytes : Bytes) : Nil
         buf.write_byte('"'.ord.to_u8)
@@ -1381,6 +1418,7 @@ module QueryFlow
         buf.write_byte('"'.ord.to_u8)
       end
 
+      # Serializes a single row `r` of `batch` as a JSON object using `json`.
       private def write_row_object(
         json : JSON::Builder,
         batch : Arrow::RecordBatch,
@@ -1395,6 +1433,7 @@ module QueryFlow
         end
       end
 
+      # Serializes the cell value at row `r` of `col` into `json`, supporting nested Arrow types.
       private def write_column_value(
         json : JSON::Builder,
         col : Arrow::ColumnArray,
